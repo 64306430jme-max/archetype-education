@@ -1,20 +1,111 @@
+import datetime
 import io
+import json
+import os
 import re
 import textwrap
-import streamlit as st
-import pandas as pd
-import numpy as np
+from typing import Any, Dict, List, Optional
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.patches import FancyBboxPatch, Rectangle
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+try:
+    from supabase import create_client
+except Exception:
+    create_client = None
 
 st.set_page_config(
     page_title="Archétype Éducation — Audit ANC 2018-06, Pilotage & Prospective",
     page_icon="🎓",
     layout="wide"
 )
+
+from auth_portail import exiger_connexion
+
+utilisateur = exiger_connexion(
+    plateforme_slug="archetype_education",
+    titre_plateforme="ARCHÉTYPE ÉDUCATION",
+)
+user_email = (utilisateur.get("email") or "").strip().lower()
+est_admin = bool(utilisateur.get("est_admin", False))
+
+
+# ==========================================
+# 0. CONNEXION & SAUVEGARDE SUPABASE
+# ==========================================
+def _get_secret_or_env(key: str) -> str:
+    try:
+        if key in st.secrets and st.secrets[key]:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.environ.get(key, "").strip()
+
+
+@st.cache_resource
+def init_supabase_client() -> Optional[Any]:
+    url = _get_secret_or_env("SUPABASE_URL")
+    key = _get_secret_or_env("SUPABASE_KEY")
+    if not url or not key or create_client is None:
+        return None
+    try:
+        return create_client(url, key)
+    except Exception:
+        return None
+
+
+def lister_dossiers_edu(client: Any, owner_email: str) -> List[Dict[str, Any]]:
+    if client is None or not owner_email:
+        return []
+    try:
+        resp = (
+            client.table("sauvegardes_outils")
+            .select("id, nom_dossier, donnees, updated_at")
+            .eq("plateforme_slug", "archetype_education")
+            .eq("owner_email", owner_email.strip().lower())
+            .order("updated_at", desc=True)
+            .execute()
+        )
+        return getattr(resp, "data", None) or []
+    except Exception:
+        return []
+
+
+def sauvegarder_dossier_edu(client: Any, owner_email: str, nom_dossier: str, donnees: Dict[str, Any]) -> bool:
+    if client is None or not owner_email or not nom_dossier.strip():
+        return False
+    payload_clean = json.loads(json.dumps(donnees, default=str))
+    row = {
+        "plateforme_slug": "archetype_education",
+        "owner_email": owner_email.strip().lower(),
+        "nom_dossier": nom_dossier.strip(),
+        "donnees": payload_clean,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    try:
+        client.table("sauvegardes_outils").upsert(
+            row, on_conflict="plateforme_slug,owner_email,nom_dossier"
+        ).execute()
+        return True
+    except Exception:
+        return False
+
+
+def supprimer_dossier_edu(client: Any, dossier_id: str) -> bool:
+    if client is None or not dossier_id:
+        return False
+    try:
+        client.table("sauvegardes_outils").delete().eq("id", dossier_id).execute()
+        return True
+    except Exception:
+        return False
+
 
 # ==========================================
 # 1. RÉFÉRENTIEL & MOYENNES PAR STRATE (ANC 2018-06 / FNOGEC)
@@ -141,6 +232,7 @@ def get_normes_etablissement(type_etab):
             "desend_max": 8.0
         }
 
+
 def afficher_synthese_unique(titre, constat, points_appui, leviers_budget):
     st.markdown("---")
     with st.container(border=True):
@@ -149,10 +241,12 @@ def afficher_synthese_unique(titre, constat, points_appui, leviers_budget):
         st.markdown(f"**2. Points d'appui & marges de manœuvre :** {points_appui}")
         st.markdown(f"**3. Arbitrages pour le Budget Prévisionnel (BP) :** {leviers_budget}")
 
+
 def afficher_aide_pedagogique_onglet(titre_aide, points_cles):
     with st.expander(f"💡 Comprendre les indicateurs — {titre_aide}", expanded=False):
         for notion, explication in points_cles:
             st.markdown(f"* **{notion} :** {explication}")
+
 
 # ==========================================
 # 2. INGESTION BALANCES COMPTABLES (ANC 2018-06)
@@ -175,11 +269,13 @@ def _read_tabular_file(file_obj):
                 continue
     return None
 
+
 def _to_num(series):
     return pd.to_numeric(
         series.astype(str).str.replace(r"[\xa0\s]", "", regex=True).str.replace(",", ".", regex=False),
         errors="coerce"
     ).fillna(0.0)
+
 
 def parse_balance_ogec(file_obj):
     name = getattr(file_obj, "name", "balance_2025.csv")
@@ -247,11 +343,13 @@ def parse_balance_ogec(file_obj):
         "dette": dette_16, "remb": remb_16, "tres": tres_51, "immo": immo_2
     }
 
+
 # ==========================================
 # 3. GÉNÉRATEURS DE RAPPORTS PDF EXÉCUTIFS
 # ==========================================
 def _box(ax, x, y, w, h, fc="#ffffff", ec="#cbd5e1", lw=1.0, r=0.012):
     ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0,rounding_size={r}", facecolor=fc, edgecolor=ec, linewidth=lw, transform=ax.transAxes))
+
 
 def _draw_lines(ax, x, y_start, items, wrap_w=115, step_y=0.016, gap_item=0.005, fontsize=7.0, color="#1e293b", bold_prefix=False):
     y = y_start
@@ -263,16 +361,19 @@ def _draw_lines(ax, x, y_start, items, wrap_w=115, step_y=0.016, gap_item=0.005,
         y -= gap_item
     return y
 
+
 def _header_pdf(ax, titre_doc, sous_titre):
     ax.add_patch(Rectangle((0, 0.915), 1, 0.085, facecolor="#0f172a", transform=ax.transAxes))
     ax.add_patch(Rectangle((0, 0.911), 1, 0.004, facecolor="#d97706", transform=ax.transAxes))
     ax.text(0.04, 0.962, titre_doc, color="white", fontsize=10.2, fontweight="bold", transform=ax.transAxes)
     ax.text(0.04, 0.930, sous_titre, color="#cbd5e1", fontsize=7.4, transform=ax.transAxes)
 
+
 def _footer_pdf(ax, gauche, page_txt):
     ax.plot([0.04, 0.96], [0.038, 0.038], color="#cbd5e1", lw=0.8, transform=ax.transAxes)
     ax.text(0.04, 0.020, gauche, fontsize=7.0, color="#64748b", transform=ax.transAxes)
     ax.text(0.96, 0.020, page_txt, ha="right", fontsize=7.0, fontweight="bold", color="#475569", transform=ax.transAxes)
+
 
 def build_pdf_retro(etab, normes, statut_immo, ans_r, p_r, c_r, ms_r, caf_r, aut_r, inv_r, amo_r, det_r, tcma_p, tcma_c, tcma_ms, gvt_pt, conv_pt, vol_pt, atouts_txt, vig_txt):
     buf = io.BytesIO()
@@ -408,6 +509,7 @@ def build_pdf_retro(etab, normes, statut_immo, ans_r, p_r, c_r, ms_r, caf_r, aut
         plt.close(fig2)
     return buf.getvalue()
 
+
 def build_pdf_tbi(etab, normes, statut_immo, norme_amort_eff, eleves, surf, score, tp, ach, ext_f, va, ms, ch_ufa_cfc, ebe, fin_val, amo_val, rn, caf, remb, aut, dette, cap_d, treso, j_treso, ro_solde, maint_m2, amo_m2, eq_loyer_m2, b_peda, ben_app, ben_stag, synthese_tbi):
     buf = io.BytesIO()
     fig = plt.figure(figsize=(8.27, 11.69), dpi=150)
@@ -508,6 +610,7 @@ def build_pdf_tbi(etab, normes, statut_immo, norme_amort_eff, eleves, surf, scor
     plt.close(fig)
     return buf.getvalue()
 
+
 def build_pdf_prospective(etab, normes, statut_immo, ppi_annuel, exec_pct, df_proj, feuille_route):
     buf = io.BytesIO()
     fig = plt.figure(figsize=(8.27, 11.69), dpi=150)
@@ -586,34 +689,77 @@ def build_pdf_prospective(etab, normes, statut_immo, ppi_annuel, exec_pct, df_pr
     plt.close(fig)
     return buf.getvalue()
 
+
 # ==========================================
 # 4. BARRE LATÉRALE : INGESTION & PARAMÉTRAGE CALIBRÉ
 # ==========================================
+sb_client = init_supabase_client()
 st.sidebar.markdown("## 🎓 Archétype Éducation")
+if sb_client is not None:
+    st.sidebar.success(f"Sauvegarde active ({user_email})")
+else:
+    st.sidebar.info("Mode Démo Local actif")
+
+if "edu_version" not in st.session_state:
+    st.session_state.edu_version = 0
+v_key = st.session_state.edu_version
+
+if sb_client is not None:
+    with st.sidebar.expander("💾 Mes établissements enregistrés", expanded=False):
+        mes_dossiers = lister_dossiers_edu(sb_client, user_email)
+        if mes_dossiers:
+            noms_dispo = [d["nom_dossier"] for d in mes_dossiers]
+            choix_d = st.selectbox("Dossier sauvegardé :", noms_dispo, key="edu_sel_dossier")
+            dossier_sel = next(d for d in mes_dossiers if d["nom_dossier"] == choix_d)
+            c_ld, c_dl = st.columns(2)
+            if c_ld.button("📂 Charger", use_container_width=True, key="edu_btn_load"):
+                st.session_state.edu_loaded_data = dossier_sel.get("donnees") or {}
+                st.session_state.edu_use_loaded = True
+                st.session_state.edu_version = v_key + 1
+                st.rerun()
+            if c_dl.button("🗑️ Supprimer", use_container_width=True, key="edu_btn_del"):
+                supprimer_dossier_edu(sb_client, dossier_sel["id"])
+                st.success("Dossier supprimé.")
+                st.rerun()
+        else:
+            st.caption("Aucun dossier enregistré pour le moment.")
+
+loaded_data = st.session_state.get("edu_loaded_data") if st.session_state.get("edu_use_loaded") else None
+
+profils_etab_opts = [
+    "Ensemble scolaire mixte (École + Collège + Lycée)",
+    "2nd degré (Lycée GT / Pro — Loi Debré)",
+    "2nd degré (Collège — Loi Debré)",
+    "1er degré (École maternelle / élémentaire)",
+    "Lycée Agricole Temps Plein (Art. L. 813-8 MASA)",
+    "MFR / Alternance (Art. L. 813-9 MASA)",
+]
+def_type_etab = loaded_data.get("type_etab", profils_etab_opts[0]) if loaded_data else profils_etab_opts[0]
 type_etab = st.sidebar.selectbox(
     "Profil & Tutelle de l'établissement",
-    [
-        "Ensemble scolaire mixte (École + Collège + Lycée)",
-        "2nd degré (Lycée GT / Pro — Loi Debré)",
-        "2nd degré (Collège — Loi Debré)",
-        "1er degré (École maternelle / élémentaire)",
-        "Lycée Agricole Temps Plein (Art. L. 813-8 MASA)",
-        "MFR / Alternance (Art. L. 813-9 MASA)"
-    ]
+    profils_etab_opts,
+    index=profils_etab_opts.index(def_type_etab) if def_type_etab in profils_etab_opts else 0,
+    key=f"edu_type_{v_key}",
 )
+
+statuts_immo_opts = [
+    "Mixte (Propriétaire partiel + Loyers AEP)",
+    "Propriétaire des murs (Pleine propriété)",
+    "Locataire (Murs portés par AEP / Diocèse)",
+]
+def_statut_immo = loaded_data.get("statut_immo", statuts_immo_opts[0]) if loaded_data else statuts_immo_opts[0]
 statut_immo = st.sidebar.selectbox(
     "Statut immobilier de l'OGEC",
-    [
-        "Mixte (Propriétaire partiel + Loyers AEP)",
-        "Propriétaire des murs (Pleine propriété)",
-        "Locataire (Murs portés par AEP / Diocèse)"
-    ]
+    statuts_immo_opts,
+    index=statuts_immo_opts.index(def_statut_immo) if def_statut_immo in statuts_immo_opts else 0,
+    key=f"edu_immo_{v_key}",
 )
+
 is_agricole = ("Agricole" in type_etab) or ("MFR" in type_etab)
 normes_base = get_normes_etablissement(type_etab)
-etab = st.sidebar.text_input("Nom de l'établissement", "Lycée Polyvalent Saint-Éloi")
+def_etab_nom = loaded_data.get("etab", "Lycée Polyvalent Saint-Éloi") if loaded_data else "Lycée Polyvalent Saint-Éloi"
+etab = st.sidebar.text_input("Nom de l'établissement", def_etab_nom, key=f"edu_nom_{v_key}")
 
-# Barème personnalisable (Fiche Indices UDOGEC / Collectivité locale)
 if "Propriétaire" in statut_immo:
     def_amort_m2 = normes_base["amort_m2"]
 elif "Locataire" in statut_immo:
@@ -624,20 +770,20 @@ else:
 with st.sidebar.expander("🎯 Barème & Normes de référence (Personnalisable)", expanded=False):
     st.caption("Saisissez ici les moyennes exactes de la fiche Indices UDOGEC ou du forfait voté par la collectivité.")
     c_n1, c_n2 = st.columns(2)
-    n_forf = c_n1.number_input("Forfait public (€/él.)", value=int(normes_base["forfait_eleve"]), step=10)
-    n_cont = c_n2.number_input("Contrib. familles (€/él.)", value=int(normes_base["contrib_eleve"]), step=10)
+    n_forf = c_n1.number_input("Forfait public (€/él.)", value=int(loaded_data["n_forf"]) if loaded_data and "n_forf" in loaded_data else int(normes_base["forfait_eleve"]), step=10, key=f"edu_nforf_{v_key}")
+    n_cont = c_n2.number_input("Contrib. familles (€/él.)", value=int(loaded_data["n_cont"]) if loaded_data and "n_cont" in loaded_data else int(normes_base["contrib_eleve"]), step=10, key=f"edu_ncont_{v_key}")
     c_n3, c_n4 = st.columns(2)
-    n_ebe = c_n3.number_input("Taux EBE moy. (%)", value=float(normes_base["taux_ebe"]), step=0.5)
-    n_caf = c_n4.number_input("Taux CAF cible (%)", value=float(normes_base["taux_caf"]), step=0.5)
+    n_ebe = c_n3.number_input("Taux EBE moy. (%)", value=float(loaded_data["n_ebe"]) if loaded_data and "n_ebe" in loaded_data else float(normes_base["taux_ebe"]), step=0.5, key=f"edu_nebe_{v_key}")
+    n_caf = c_n4.number_input("Taux CAF cible (%)", value=float(loaded_data["n_caf"]) if loaded_data and "n_caf" in loaded_data else float(normes_base["taux_caf"]), step=0.5, key=f"edu_ncaf_{v_key}")
     c_n5, c_n6 = st.columns(2)
-    n_ms = c_n5.number_input("Poids MS moy. (%)", value=float(normes_base["poids_ms"]), step=1.0)
-    n_peda = c_n6.number_input("Budget pédago. (€/él.)", value=int(normes_base["b_peda"]), step=5)
+    n_ms = c_n5.number_input("Poids MS moy. (%)", value=float(loaded_data["n_ms"]) if loaded_data and "n_ms" in loaded_data else float(normes_base["poids_ms"]), step=1.0, key=f"edu_nms_{v_key}")
+    n_peda = c_n6.number_input("Budget pédago. (€/él.)", value=int(loaded_data["n_peda"]) if loaded_data and "n_peda" in loaded_data else int(normes_base["b_peda"]), step=5, key=f"edu_npeda_{v_key}")
     c_n7, c_n8 = st.columns(2)
-    n_maint = c_n7.number_input("Maintenance (€/m²)", value=float(normes_base["maint_m2"]), step=1.0)
-    n_amort = c_n8.number_input("Amortissements (€/m²)", value=float(def_amort_m2), step=1.0)
+    n_maint = c_n7.number_input("Maintenance (€/m²)", value=float(loaded_data["n_maint"]) if loaded_data and "n_maint" in loaded_data else float(normes_base["maint_m2"]), step=1.0, key=f"edu_nmaint_{v_key}")
+    n_amort = c_n8.number_input("Amortissements (€/m²)", value=float(loaded_data["n_amort"]) if loaded_data and "n_amort" in loaded_data else float(def_amort_m2), step=1.0, key=f"edu_namort_{v_key}")
     c_n9, c_n10 = st.columns(2)
-    n_des_max = c_n9.number_input("Désendettement max (ans)", value=float(normes_base["desend_max"]), step=0.5)
-    n_j_tr = c_n10.number_input("Trésorerie cible (jours)", value=int(normes_base["jours_treso"]), step=5)
+    n_des_max = c_n9.number_input("Désendettement max (ans)", value=float(loaded_data["n_des_max"]) if loaded_data and "n_des_max" in loaded_data else float(normes_base["desend_max"]), step=0.5, key=f"edu_ndes_{v_key}")
+    n_j_tr = c_n10.number_input("Trésorerie cible (jours)", value=int(loaded_data["n_j_tr"]) if loaded_data and "n_j_tr" in loaded_data else int(normes_base["jours_treso"]), step=5, key=f"edu_njtr_{v_key}")
 
 normes = dict(normes_base)
 normes.update({
@@ -655,9 +801,9 @@ normes.update({
 norme_amort_eff = float(n_amort)
 
 c_sb1, c_sb2 = st.sidebar.columns(2)
-eleves_tot = c_sb1.number_input("Élèves (initial)", min_value=1, value=650, step=10)
-surface_m2 = c_sb2.number_input("Surface bâtie (m²)", min_value=100, value=4800, step=100)
-taux_internat = st.sidebar.slider("Taux demi-pensionnaires / internes (%)", 0, 100, int(normes["tx_internat"]), 5)
+eleves_tot = c_sb1.number_input("Élèves (initial)", min_value=1, value=int(loaded_data["eleves_tot"]) if loaded_data and "eleves_tot" in loaded_data else 650, step=10, key=f"edu_el_{v_key}")
+surface_m2 = c_sb2.number_input("Surface bâtie (m²)", min_value=100, value=int(loaded_data["surface_m2"]) if loaded_data and "surface_m2" in loaded_data else 4800, step=100, key=f"edu_surf_{v_key}")
+taux_internat = st.sidebar.slider("Taux demi-pensionnaires / internes (%)", 0, 100, int(loaded_data["taux_internat"]) if loaded_data and "taux_internat" in loaded_data else int(normes["tx_internat"]), 5, key=f"edu_int_{v_key}")
 internes_tot = int(round(eleves_tot * taux_internat / 100))
 
 st.sidebar.markdown("### 1. Ingestion Balances (2021-2025)")
@@ -679,6 +825,21 @@ if source_reelle:
     d_det = dern["dette"] if dern["dette"] > 0 else 880000.0
     d_remb = dern["remb"] if dern["remb"] > 0 else 85000.0
     d_tres = dern["tres"] if dern["tres"] > 0 else 420000.0
+elif loaded_data:
+    d_f74 = float(loaded_data.get("f_74", eleves_tot * normes["forfait_eleve"]))
+    d_c756 = float(loaded_data.get("c_756", eleves_tot * normes["contrib_eleve"]))
+    d_a70 = float(loaded_data.get("a_70", internes_tot * 780 + 45000))
+    d_autp = float(loaded_data.get("aut_p", 45000.0))
+    d_ach = float(loaded_data.get("ach_peda", eleves_tot * normes["b_peda"])) + float(loaded_data.get("ach_resto", internes_tot * 290))
+    d_loy = float(loaded_data.get("loyers_613", 65000.0))
+    d_maint = float(loaded_data.get("maint_615", surface_m2 * normes["maint_m2"]))
+    d_ext = float(loaded_data.get("fluides_606", 0.0)) + float(loaded_data.get("autres_ext", 0.0))
+    d_ms = float(loaded_data.get("ms_prive", 0.0)) + float(loaded_data.get("ms_vie_scol", 0.0)) + float(loaded_data.get("ms_admin", 0.0)) + float(loaded_data.get("ms_tech", 0.0))
+    d_fin = float(loaded_data.get("fin_66", 38000.0))
+    d_amo = float(loaded_data.get("amort_68", surface_m2 * norme_amort_eff))
+    d_det = float(loaded_data.get("dette_16", 880000.0))
+    d_remb = float(loaded_data.get("remb_16", 85000.0))
+    d_tres = float(loaded_data.get("treso_51", 420000.0))
 else:
     d_f74 = float(eleves_tot * normes["forfait_eleve"])
     d_c756 = float(eleves_tot * normes["contrib_eleve"])
@@ -710,44 +871,127 @@ else:
     d_tres = 420000.0
 
 st.sidebar.markdown("### 2. Recettes & Pôle Hors Contrat")
-f_74 = st.sidebar.number_input("Forfaits & Subv. publiques (74) (€)", value=float(d_f74), step=10000.0)
-c_756 = st.sidebar.number_input("Contributions familles scolarité (756) (€)", value=float(d_c756), step=10000.0)
-a_70 = st.sidebar.number_input("Restauration, internat & annexes (70) (€)", value=float(d_a70), step=10000.0)
-aut_p = st.sidebar.number_input("Autres produits (75/78/79) (€)", value=float(d_autp), step=5000.0)
+f_74 = st.sidebar.number_input("Forfaits & Subv. publiques (74) (€)", value=float(d_f74), step=10000.0, key=f"edu_f74_{v_key}")
+c_756 = st.sidebar.number_input("Contributions familles scolarité (756) (€)", value=float(d_c756), step=10000.0, key=f"edu_c756_{v_key}")
+a_70 = st.sidebar.number_input("Restauration, internat & annexes (70) (€)", value=float(d_a70), step=10000.0, key=f"edu_a70_{v_key}")
+aut_p = st.sidebar.number_input("Autres produits (75/78/79) (€)", value=float(d_autp), step=5000.0, key=f"edu_autp_{v_key}")
 
-activer_ufa_cfc = st.sidebar.checkbox("Intégrer un pôle Apprentissage (UFA) & CFC", value=(True if "Lycée" in type_etab or is_agricole else False))
+def_ufa_act = bool(loaded_data["activer_ufa_cfc"]) if (loaded_data and "activer_ufa_cfc" in loaded_data) else (True if "Lycée" in type_etab or is_agricole else False)
+activer_ufa_cfc = st.sidebar.checkbox("Intégrer un pôle Apprentissage (UFA) & CFC", value=def_ufa_act, key=f"edu_ufa_chk_{v_key}")
 prod_ufa, ch_ufa, prod_cfc, ch_cfc, app_tot, stag_tot = 0.0, 0.0, 0.0, 0.0, 1, 1
 if activer_ufa_cfc:
     with st.sidebar.expander("🎓 Détail UFA (Apprentissage) & CFC", expanded=True):
-        app_tot = st.number_input("Effectif apprentis (UFA)", min_value=1, value=110, step=5)
-        prod_ufa = st.number_input("Produits UFA (NPEC OPCO, TA) (€)", value=740000.0, step=10000.0)
-        ch_ufa = st.number_input("Charges UFA (Formateurs, redevance CFA) (€)", value=645000.0, step=10000.0)
-        stag_tot = st.number_input("Stagiaires Formation Continue (CFC)", min_value=1, value=75, step=5)
-        prod_cfc = st.number_input("Produits CFC (Entreprises, CPF, Région) (€)", value=115000.0, step=5000.0)
-        ch_cfc = st.number_input("Charges CFC (Vacataires, com., matériel) (€)", value=103000.0, step=5000.0)
+        app_tot = st.number_input("Effectif apprentis (UFA)", min_value=1, value=int(loaded_data["app_tot"]) if loaded_data and "app_tot" in loaded_data else 110, step=5, key=f"edu_app_{v_key}")
+        prod_ufa = st.number_input("Produits UFA (NPEC OPCO, TA) (€)", value=float(loaded_data["prod_ufa"]) if loaded_data and "prod_ufa" in loaded_data else 740000.0, step=10000.0, key=f"edu_pufa_{v_key}")
+        ch_ufa = st.number_input("Charges UFA (Formateurs, redevance CFA) (€)", value=float(loaded_data["ch_ufa"]) if loaded_data and "ch_ufa" in loaded_data else 645000.0, step=10000.0, key=f"edu_cufa_{v_key}")
+        stag_tot = st.number_input("Stagiaires Formation Continue (CFC)", min_value=1, value=int(loaded_data["stag_tot"]) if loaded_data and "stag_tot" in loaded_data else 75, step=5, key=f"edu_stag_{v_key}")
+        prod_cfc = st.number_input("Produits CFC (Entreprises, CPF, Région) (€)", value=float(loaded_data["prod_cfc"]) if loaded_data and "prod_cfc" in loaded_data else 115000.0, step=5000.0, key=f"edu_pcfc_{v_key}")
+        ch_cfc = st.number_input("Charges CFC (Vacataires, com., matériel) (€)", value=float(loaded_data["ch_cfc"]) if loaded_data and "ch_cfc" in loaded_data else 103000.0, step=5000.0, key=f"edu_ccfc_{v_key}")
 
 with st.sidebar.expander("👥 3. Granularité RH (Masse Salariale 64)", expanded=True):
     st.caption("Salaires + charges patronales (hors enseignants payés par l'État).")
-    ms_prive = st.number_input("Enseignants de droit privé (Rempl., hors contrat)", value=float(round(d_ms * 0.14)), step=5000.0)
-    ms_vie_scol = st.number_input("Vie scolaire, éducateurs, surveillants, AESH", value=float(round(d_ms * 0.34)), step=5000.0)
-    ms_admin = st.number_input("Administration, direction, comptabilité", value=float(round(d_ms * 0.27)), step=5000.0)
-    ms_tech = st.number_input("Technique, entretien, accueil & restauration", value=float(round(d_ms * 0.25)), step=5000.0)
+    ms_prive = st.number_input("Enseignants de droit privé (Rempl., hors contrat)", value=float(loaded_data["ms_prive"]) if loaded_data and "ms_prive" in loaded_data and not source_reelle else float(round(d_ms * 0.14)), step=5000.0, key=f"edu_ms1_{v_key}")
+    ms_vie_scol = st.number_input("Vie scolaire, éducateurs, surveillants, AESH", value=float(loaded_data["ms_vie_scol"]) if loaded_data and "ms_vie_scol" in loaded_data and not source_reelle else float(round(d_ms * 0.34)), step=5000.0, key=f"edu_ms2_{v_key}")
+    ms_admin = st.number_input("Administration, direction, comptabilité", value=float(loaded_data["ms_admin"]) if loaded_data and "ms_admin" in loaded_data and not source_reelle else float(round(d_ms * 0.27)), step=5000.0, key=f"edu_ms3_{v_key}")
+    ms_tech = st.number_input("Technique, entretien, accueil & restauration", value=float(loaded_data["ms_tech"]) if loaded_data and "ms_tech" in loaded_data and not source_reelle else float(round(d_ms * 0.25)), step=5000.0, key=f"edu_ms4_{v_key}")
     ms_totale = ms_prive + ms_vie_scol + ms_admin + ms_tech
 
 with st.sidebar.expander("⚙️ 4. Achats, Maintenance & Fluides (60-62)", expanded=True):
-    ach_peda = st.number_input("Budget pédagogique direct (601/606)", value=float(eleves_tot * normes["b_peda"]), step=2000.0)
-    ach_resto = st.number_input("Achats denrées restauration (601)", value=float(max(0.0, d_ach - eleves_tot * normes["b_peda"])), step=5000.0)
-    maint_615 = st.number_input("Maintenance & réparations bâtiments (615)", value=float(d_maint), step=5000.0)
-    fluides_606 = st.number_input("Énergie & fluides (Eau, Gaz, Élec)", value=float(round(d_ext * 0.55)), step=5000.0)
-    autres_ext = st.number_input("Autres charges externes (Assur., honoraires...)", value=float(round(d_ext * 0.45)), step=5000.0)
-    loyers_613 = st.number_input("Loyers immobiliers versés à l'AEP (613)", value=float(d_loy), step=5000.0)
+    ach_peda = st.number_input("Budget pédagogique direct (601/606)", value=float(loaded_data["ach_peda"]) if loaded_data and "ach_peda" in loaded_data and not source_reelle else float(eleves_tot * normes["b_peda"]), step=2000.0, key=f"edu_aped_{v_key}")
+    ach_resto = st.number_input("Achats denrées restauration (601)", value=float(loaded_data["ach_resto"]) if loaded_data and "ach_resto" in loaded_data and not source_reelle else float(max(0.0, d_ach - eleves_tot * normes["b_peda"])), step=5000.0, key=f"edu_ares_{v_key}")
+    maint_615 = st.number_input("Maintenance & réparations bâtiments (615)", value=float(d_maint), step=5000.0, key=f"edu_m615_{v_key}")
+    fluides_606 = st.number_input("Énergie & fluides (Eau, Gaz, Élec)", value=float(loaded_data["fluides_606"]) if loaded_data and "fluides_606" in loaded_data and not source_reelle else float(round(d_ext * 0.55)), step=5000.0, key=f"edu_flu_{v_key}")
+    autres_ext = st.number_input("Autres charges externes (Assur., honoraires...)", value=float(loaded_data["autres_ext"]) if loaded_data and "autres_ext" in loaded_data and not source_reelle else float(round(d_ext * 0.45)), step=5000.0, key=f"edu_aext_{v_key}")
+    loyers_613 = st.number_input("Loyers immobiliers versés à l'AEP (613)", value=float(d_loy), step=5000.0, key=f"edu_l613_{v_key}")
 
 st.sidebar.markdown("### 5. Patrimoine, Dette & Trésorerie")
-amort_68 = st.sidebar.number_input("Dotations aux amortissements (681) (€)", value=float(d_amo), step=5000.0)
-fin_66 = st.sidebar.number_input("Intérêts des emprunts (66) (€)", value=float(d_fin), step=2000.0)
-dette_16 = st.sidebar.number_input("Encours dette immobilière au 31/12 (€)", value=float(d_det), step=25000.0)
-remb_16 = st.sidebar.number_input("Remboursement annuel capital emprunts (€)", value=float(d_remb), step=5000.0)
-treso_51 = st.sidebar.number_input("Trésorerie globale disponible (€)", value=float(d_tres), step=10000.0)
+amort_68 = st.sidebar.number_input("Dotations aux amortissements (681) (€)", value=float(d_amo), step=5000.0, key=f"edu_a68_{v_key}")
+fin_66 = st.sidebar.number_input("Intérêts des emprunts (66) (€)", value=float(d_fin), step=2000.0, key=f"edu_f66_{v_key}")
+dette_16 = st.sidebar.number_input("Encours dette immobilière au 31/12 (€)", value=float(d_det), step=25000.0, key=f"edu_d16_{v_key}")
+remb_16 = st.sidebar.number_input("Remboursement annuel capital emprunts (€)", value=float(d_remb), step=5000.0, key=f"edu_r16_{v_key}")
+treso_51 = st.sidebar.number_input("Trésorerie globale disponible (€)", value=float(d_tres), step=10000.0, key=f"edu_t51_{v_key}")
+
+if sb_client is not None:
+    st.sidebar.markdown("---")
+    if st.sidebar.button("💾 Enregistrer cet établissement", type="primary", use_container_width=True, key="edu_btn_save"):
+        payload_dossier = {
+            "type_etab": type_etab,
+            "statut_immo": statut_immo,
+            "etab": etab,
+            "n_forf": int(n_forf),
+            "n_cont": int(n_cont),
+            "n_ebe": float(n_ebe),
+            "n_caf": float(n_caf),
+            "n_ms": float(n_ms),
+            "n_peda": int(n_peda),
+            "n_maint": float(n_maint),
+            "n_amort": float(n_amort),
+            "n_des_max": float(n_des_max),
+            "n_j_tr": int(n_j_tr),
+            "eleves_tot": int(eleves_tot),
+            "surface_m2": int(surface_m2),
+            "taux_internat": int(taux_internat),
+            "f_74": float(f_74),
+            "c_756": float(c_756),
+            "a_70": float(a_70),
+            "aut_p": float(aut_p),
+            "activer_ufa_cfc": bool(activer_ufa_cfc),
+            "app_tot": int(app_tot),
+            "prod_ufa": float(prod_ufa),
+            "ch_ufa": float(ch_ufa),
+            "stag_tot": int(stag_tot),
+            "prod_cfc": float(prod_cfc),
+            "ch_cfc": float(ch_cfc),
+            "ms_prive": float(ms_prive),
+            "ms_vie_scol": float(ms_vie_scol),
+            "ms_admin": float(ms_admin),
+            "ms_tech": float(ms_tech),
+            "ach_peda": float(ach_peda),
+            "ach_resto": float(ach_resto),
+            "maint_615": float(maint_615),
+            "fluides_606": float(fluides_606),
+            "autres_ext": float(autres_ext),
+            "loyers_613": float(loyers_613),
+            "amort_68": float(amort_68),
+            "fin_66": float(fin_66),
+            "dette_16": float(dette_16),
+            "remb_16": float(remb_16),
+            "treso_51": float(treso_51),
+        }
+        if sauvegarder_dossier_edu(sb_client, user_email, etab, payload_dossier):
+            st.sidebar.success(f"Dossier « {etab} » enregistré.")
+        else:
+            st.sidebar.warning("Impossible d'enregistrer le dossier.")
+
+if est_admin and sb_client is not None:
+    with st.sidebar.expander("🛡️ Admin — Tous les établissements"):
+        try:
+            tous_adm = (
+                sb_client.table("sauvegardes_outils")
+                .select("id, owner_email, nom_dossier, updated_at")
+                .eq("plateforme_slug", "archetype_education")
+                .order("updated_at", desc=True)
+                .execute()
+                .data
+                or []
+            )
+            if not tous_adm:
+                st.caption("Aucun dossier enregistré sur Archétype Éducation.")
+            else:
+                df_adm = pd.DataFrame(tous_adm)[["owner_email", "nom_dossier"]].rename(
+                    columns={"owner_email": "Propriétaire", "nom_dossier": "Établissement"}
+                )
+                st.dataframe(df_adm, use_container_width=True, hide_index=True)
+                libelles_adm = [f"{r['nom_dossier']} ({r['owner_email']})" for r in tous_adm]
+                cible_adm = st.selectbox("Purger un établissement :", libelles_adm, key="adm_purge_edu_sel")
+                if st.button("🗑️ Purger ce dossier", key="adm_purge_edu_btn"):
+                    idx_adm = libelles_adm.index(cible_adm)
+                    supprimer_dossier_edu(sb_client, tous_adm[idx_adm]["id"])
+                    st.success("Dossier purgé.")
+                    st.rerun()
+        except Exception as exc:
+            st.caption(f"Lecture admin indisponible : {exc}")
+
 
 # ==========================================
 # 5. CALCULS DU MOTEUR FINANCIER (COHÉRENCE EBE -> CAF)
@@ -762,7 +1006,6 @@ ch_achats = ach_peda + ach_resto
 ch_ext_hors_achats = maint_615 + fluides_606 + autres_ext + loyers_613
 tc = ch_achats + ch_ext_hors_achats + ms_totale + ch_ufa_cfc_tot + fin_66 + amort_68
 
-# Cascade SIG mathématiquement cohérente : EBE - Frais financiers (66) = CAF
 marge_brute = tp - ch_achats
 valeur_ajoutee = marge_brute - ch_ext_hors_achats
 ebe = valeur_ajoutee - ms_totale - ch_ufa_cfc_tot
@@ -774,7 +1017,6 @@ autofin_net = caf - remb_16
 tcaf = (caf / tp * 100) if tp > 0 else 0.0
 poids_fin_tp = (fin_66 / tp * 100) if tp > 0 else 0.0
 
-# Bilan, Endettement, Amortissements & Règle d'Or
 ch_dec = max(1.0, tc - amort_68)
 j_treso = int(round((treso_51 / ch_dec) * 365))
 cap_desend = (dette_16 / caf) if caf > 0 else 99.9
@@ -784,7 +1026,6 @@ taux_abs_caf = (annuite_dette / caf * 100) if caf > 0 else 100.0
 ro_solde = c_756 - (amort_68 + fin_66 + loyers_613)
 ro_ok = ro_solde >= 0
 
-# Ratios unitaires & patrimoniaux relativisés Propriétaire / Locataire
 forfait_eleve_reel = f_74 / max(1, eleves_tot)
 contrib_eleve_reel = c_756 / max(1, eleves_tot)
 maint_m2 = maint_615 / max(1, surface_m2)
@@ -806,7 +1047,6 @@ ch_resto_directes = ach_resto + (ms_tech * 0.45) + (fluides_606 * 0.25)
 marge_resto = a_70 - ch_resto_directes
 tx_couv_resto = (a_70 / ch_resto_directes * 100) if ch_resto_directes > 0 else 100.0
 
-# Pôle Hors Contrat (UFA et Formation Continue)
 marge_ufa = prod_ufa - ch_ufa
 marge_cfc = prod_cfc - ch_cfc
 ben_par_apprenti = (marge_ufa / max(1, app_tot)) if activer_ufa_cfc else 0.0
@@ -817,6 +1057,7 @@ s_ro = 25 if ro_ok else max(0, int(round(25 + (ro_solde / max(1.0, c_756)) * 60)
 s_treso = min(25, max(0, int(round((j_treso / max(1, normes["jours_treso"])) * 22))))
 s_det = 20 if cap_desend <= normes["desend_moy"] else (14 if cap_desend <= normes["desend_max"] else (6 if cap_desend <= 11 else 0))
 health_score = min(100, s_caf + s_ro + s_treso + s_det)
+
 
 # ==========================================
 # 6. INTERFACE PRINCIPALE + GUIDE PÉDAGOGIQUE
@@ -831,17 +1072,17 @@ with st.expander("📖 Guide pédagogique : relativiser les normes selon le stat
     with gp_c1:
         st.markdown("**1. Propriétaire vs Locataire : Relativiser les normes**")
         st.markdown("""* **Pourquoi les amortissements (681) varient :** un OGEC **propriétaire** amortit les bâtiments (repère : **18 €/m²** en école primaire où les murs sont souvent anciens, **30 à 40 €/m²** en collège/lycée/agricole). À l'inverse, un OGEC **locataire** (murs portés par une AEP ou le diocèse) n'amortit que le mobilier et l'informatique (**8 à 12 €/m²**), mais paie un **loyer (613)**.
-* **L'indicateur « Équivalent Loyer » :** pour comparer équitablement propriétaires et locataires, on additionne `(Amortissements 681 + Loyers 613 + Intérêts 66) / m²`.
-* **La Règle d'Or :** quelle que soit la structure juridique, les *contributions des familles* (756) doivent couvrir l'ensemble de cette charge immobilière sans ponctionner les forfaits publics.""")
+- **L'indicateur « Équivalent Loyer » :** pour comparer équitablement propriétaires et locataires, on additionne `(Amortissements 681 + Loyers 613 + Intérêts 66) / m²`.
+- **La Règle d'Or :** quelle que soit la structure juridique, les *contributions des familles* (756) doivent couvrir l'ensemble de cette charge immobilière sans ponctionner les forfaits publics.""")
     with gp_c2:
         st.markdown("**2. Cohérence EBE → CAF → Autofinancement Net**")
         st.markdown("""* **EBE (Excédent Brut d'Exploitation) :** marge dégagée par l'activité courante avant banques et amortissements.
-* **CAF (Capacité d'Autofinancement) :** égale à l'`EBE - Frais financiers (intérêts)`. C'est la ressource interne dégagée sur l'année.
-* **Autofinancement Net :** `CAF - Remboursement du capital des emprunts`. C'est l'argent réellement disponible pour financer le renouvellement courant sans réemprunter.""")
+- **CAF (Capacité d'Autofinancement) :** égale à l'`EBE - Frais financiers (intérêts)`. C'est la ressource interne dégagée sur l'année.
+- **Autofinancement Net :** `CAF - Remboursement du capital des emprunts`. C'est l'argent réellement disponible pour financer le renouvellement courant sans réemprunter.""")
     with gp_c3:
         st.markdown("**3. Pôle Hors Contrat (UFA & CFC) & Spécificités**")
         st.markdown("""* **UFA & Formation Continue :** ces deux activités hors contrat doivent chacune dégager un **bénéfice net positif** (cibles indicatives : **+600 à +1 000 €/apprenti** et **+100 à +250 €/stagiaire FC**) pour renforcer la CAF globale sans jamais peser sur l'activité scolaire sous contrat.
-* **MFR & Lycées Agricoles :** en **MFR**, les formateurs sont payés par l'association (masse salariale interne > 60 %) ; en **Lycée Agricole**, le poids de l'internat (~45 %) et des plateaux techniques augmente les charges immobilières et d'énergie.""")
+- **MFR & Lycées Agricoles :** en **MFR**, les formateurs sont payés par l'association (masse salariale interne > 60 %) ; en **Lycée Agricole**, le poids de l'internat (~45 %) et des plateaux techniques augmente les charges immobilières et d'énergie.""")
 
 onglets = st.tabs([
     "📊 1. Rétrospective (Trajectoire & Renouvellement)",
@@ -974,7 +1215,6 @@ with onglets[1]:
     if poids_fin_tp > 2.5:
         st.warning(f"**Diagnostic EBE → CAF :** Les intérêts d'emprunts ({fin_66:,.0f} €, soit **{poids_fin_tp:.1f} %** des produits) amputent fortement l'EBE ({tebe:.1f} %) pour ramener la CAF à {tcaf:.1f} %. L'endettement pèse sur la rentabilité.".replace(",", " "))
 
-    # Tableau SIG en pleine largeur pour une lisibilité parfaite de toutes les colonnes
     st.markdown("**1. Cascade des Soldes Intermédiaires de Gestion (ANC 2018-06) vs Normes**")
     df_sig = pd.DataFrame([
         {"Solde Intermédiaire de Gestion": "Total Produits d'Exploitation (70/74/75 + UFA/CFC)", "Montant (€)": f"{tp:,.0f} €".replace(",", " "), "% Produits": "100,0 %", "Moyenne / Norme": "Base 100 %"},
@@ -1009,7 +1249,7 @@ with onglets[1]:
         d_c1, d_c2 = st.columns(2)
         d_c1.metric("Désendettement OGEC", f"{cap_desend:.1f} ans", f"Moy. {normes['desend_moy']} a. | Max {normes['desend_max']} a.", delta_color="normal" if cap_desend <= normes["desend_max"] else "inverse")
         d_c2.metric("Absorption CAF / Dette", f"{taux_abs_caf:.0f} %", "Annuité / CAF (Max 75 %)", delta_color="normal" if taux_abs_caf <= 75 else "inverse")
-        
+
         d_c3, d_c4 = st.columns(2)
         d_c3.metric("Amortissements (681)", f"{amort_m2:.1f} €/m²", f"Repère {statut_immo.split()[0]} : {norme_amort_eff:.0f} €/m²")
         d_c4.metric("Équivalent Loyer Global", f"{eq_loyer_m2:.1f} €/m²", f"Amort+Loyer+Int (Repère ~{norme_eq_loyer:.0f} €)")
